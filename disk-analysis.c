@@ -13,6 +13,7 @@
 #include "fluxstream.h"
 #include "input.h"
 #include "json-export.h"
+#include "stx-export.h"
 #include "mfm.h"
 #include "visualise.h"
 
@@ -29,6 +30,43 @@ void print_help(char *binary_name)
 	printf(" -o <dir>: extract files to directory\n");
 	printf(" -v <file>: write flux visualisation to PNG file\n");
 	printf(" -j <dir>: write flux/mfm/filesystem visualisation data to JSON in directory\n");
+	printf(" -s <file>: write a raw sector image (.st) using the boot sector's geometry;\n"
+	       "            unreadable sectors are written as zeros\n");
+	printf(" -x <file>: write a Pasti image (.stx), keeping copy protection: odd sector\n"
+	       "            IDs, CRC errors, fuzzy bits and sector timing\n");
+}
+
+/* Write every logical sector, in .st order, to path. Returns the number of
+ * sectors that had to be zero-filled, or -1 on error. */
+static int write_st_image(struct disk *disk_data, struct bpb *bpb, const char *path)
+{
+	FILE *f = fopen(path, "wb");
+	if (f == NULL) {
+		log_err("Cannot open %s: %s", path, strerror(errno));
+		return -1;
+	}
+	uint8_t *zeros = calloc(bpb->bytes_per_sector, 1);
+	int missing = 0;
+	for (uint32_t lsn = 0; lsn < bpb->total_sectors; lsn++) {
+		struct sector *s = get_logical_sector(disk_data, bpb, (uint16_t)lsn);
+		const uint8_t *buf = zeros;
+		if (s != NULL && s->data.data_len >= bpb->bytes_per_sector)
+			buf = s->data.data;
+		else
+			missing++;
+		if (fwrite(buf, 1, bpb->bytes_per_sector, f) != bpb->bytes_per_sector) {
+			log_err("Write to %s failed: %s", path, strerror(errno));
+			free(zeros);
+			fclose(f);
+			return -1;
+		}
+	}
+	free(zeros);
+	if (fclose(f) != 0) {
+		log_err("Write to %s failed: %s", path, strerror(errno));
+		return -1;
+	}
+	return missing;
 }
 
 void init_struct_disk(struct disk_streams *disk, char *name_prefix)
@@ -225,10 +263,12 @@ int main(int argc, char *argv[])
 	char *out_dir    = NULL;
 	char *vis_file   = NULL;
 	char *json_dir   = NULL;
+	char *st_file    = NULL;
+	char *stx_file   = NULL;
 	int log_level = LOG_INFO;
 
 	opterr = 0;	// silence error output on bad options
-	while ((c = getopt(argc, argv, "dhj:n:o:v:")) != -1) {
+	while ((c = getopt(argc, argv, "dhj:n:o:s:v:x:")) != -1) {
 		switch (c) {
 		case 'n': {
 			fn_prefix = optarg;
@@ -244,6 +284,14 @@ int main(int argc, char *argv[])
 		}
 		case 'j': {
 			json_dir = optarg;
+			break;
+		}
+		case 's': {
+			st_file = optarg;
+			break;
+		}
+		case 'x': {
+			stx_file = optarg;
 			break;
 		}
 		case 'd': {
@@ -283,6 +331,12 @@ int main(int argc, char *argv[])
 
 	consolidate_sectors(&disk, &disk_data);
 
+	int recovered = fill_missing_sectors(&disk, &disk_data);
+	if (recovered > 0)
+		printf("Recovered %d sector%s the MFM decoder missed by re-decoding the flux\n",
+		       recovered, recovered == 1 ? "" : "s");
+	detect_protection(&disk);
+
 	struct bpb bpb;
 	struct bpb *bpb_ptr = NULL;
 	struct fat fat;
@@ -309,6 +363,27 @@ int main(int argc, char *argv[])
 			log_err("Failed to write JSON export to %s", json_dir);
 		else
 			printf("JSON export written to: %s\n", json_dir);
+	}
+
+	if (stx_file != NULL) {
+		struct stx_stats ss;
+		if (export_stx(&disk, stx_file, &ss) == 0)
+			printf("STX image written to: %s (%d tracks, %d sectors; %d timed, "
+			       "%d CRC errors, %d fuzzy, %d without data, %d odd IDs, "
+			       "%d ghost tracks dropped)\n",
+			       stx_file, ss.tracks, ss.sectors, ss.timed, ss.crc_errors,
+			       ss.fuzzy, ss.no_data, ss.odd_ids, ss.ghost_tracks);
+	}
+
+	if (st_file != NULL) {
+		if (!have_bpb)
+			log_err("No boot sector geometry; not writing %s", st_file);
+		else {
+			int missing = write_st_image(&disk_data, &bpb, st_file);
+			if (missing >= 0)
+				printf("Sector image written to: %s (%d of %u sectors zero-filled)\n",
+				       st_file, missing, bpb.total_sectors);
+		}
 	}
 
 	if (!have_bpb) {

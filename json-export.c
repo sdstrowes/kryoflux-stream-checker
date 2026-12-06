@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -119,7 +120,9 @@ static int write_disk_json(struct disk_streams *disk, struct disk *disk_data,
 	else
 		memset(fsmap, 0, sizeof(fsmap));
 
-	fprintf(f, "{\n  \"sides\": %d,\n  \"track_max\": %d,\n  \"side\": [\n", SIDES, TRACK_MAX);
+	fprintf(f, "{\n  \"source\": ");
+	write_json_string(f, disk->name_prefix);
+	fprintf(f, ",\n  \"sides\": %d,\n  \"track_max\": %d,\n  \"side\": [\n", SIDES, TRACK_MAX);
 
 	int s, t;
 	for (s = 0; s < SIDES; s++) {
@@ -242,20 +245,167 @@ static int write_track_flux_json(struct track *track, const char *out_dir)
 	return 0;
 }
 
+/* Pulls the "source" field back out of a previously-written disk.json,
+ * without a full JSON parser: write_disk_json() always emits it as the very
+ * first field in a fixed format, so a bounded scan for the literal key is
+ * enough. Returns a heap string (caller frees) or NULL if not found. */
+static char *read_dataset_source(const char *disk_json_path)
+{
+	FILE *f = fopen(disk_json_path, "r");
+	if (f == NULL)
+		return NULL;
+
+	char buf[4096];
+	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = '\0';
+
+	const char *key = "\"source\": \"";
+	char *p = strstr(buf, key);
+	if (p == NULL)
+		return NULL;
+	p += strlen(key);
+
+	char out[4096];
+	size_t oi = 0;
+	while (*p != '\0' && *p != '"' && oi + 1 < sizeof(out)) {
+		if (*p == '\\' && *(p + 1) != '\0') {
+			p++;
+			switch (*p) {
+			case 'n': out[oi++] = '\n'; break;
+			case 'r': out[oi++] = '\r'; break;
+			case 't': out[oi++] = '\t'; break;
+			default:  out[oi++] = *p;   break;
+			}
+		} else {
+			out[oi++] = *p;
+		}
+		p++;
+	}
+	out[oi] = '\0';
+
+	return strdup(out);
+}
+
+/* (Re)writes <root>/manifest.json by scanning <root> for subdirectories that
+ * contain a disk.json, so it always reflects reality (added/removed
+ * datasets) rather than drifting from an incrementally-patched file. Lets
+ * the viewer offer a dataset switcher when a served root holds more than
+ * one disk's exported output. */
+static void update_manifest(const char *out_dir)
+{
+	char root[4096];
+	snprintf(root, sizeof(root), "%s", out_dir);
+
+	size_t len = strlen(root);
+	while (len > 1 && root[len - 1] == '/')
+		root[--len] = '\0';
+
+	char *slash = strrchr(root, '/');
+	if (slash != NULL)
+		*slash = '\0';
+	else
+		snprintf(root, sizeof(root), ".");
+
+	DIR *dir = opendir(root);
+	if (dir == NULL) {
+		log_err("Could not open %s for manifest scan: %s", root, strerror(errno));
+		return;
+	}
+
+	static char names[1024][256];
+	int count = 0;
+	struct dirent *ent;
+	while (count < 1024 && (ent = readdir(dir)) != NULL) {
+		if (ent->d_name[0] == '.')
+			continue;
+
+		char disk_json_path[4096];
+		snprintf(disk_json_path, sizeof(disk_json_path), "%s/%s/disk.json", root, ent->d_name);
+		FILE *test = fopen(disk_json_path, "r");
+		if (test == NULL)
+			continue;
+		fclose(test);
+
+		snprintf(names[count], sizeof(names[count]), "%s", ent->d_name);
+		count++;
+	}
+	closedir(dir);
+
+	int i, j;
+	for (i = 1; i < count; i++) {
+		char tmp[256];
+		snprintf(tmp, sizeof(tmp), "%s", names[i]);
+		for (j = i - 1; j >= 0 && strcmp(names[j], tmp) > 0; j--)
+			snprintf(names[j + 1], sizeof(names[j + 1]), "%s", names[j]);
+		snprintf(names[j + 1], sizeof(names[j + 1]), "%s", tmp);
+	}
+
+	char path[4096];
+	snprintf(path, sizeof(path), "%s/manifest.json", root);
+	FILE *f = fopen(path, "w");
+	if (f == NULL) {
+		log_err("Could not open %s for writing", path);
+		return;
+	}
+
+	fprintf(f, "{\n  \"datasets\": [");
+	for (i = 0; i < count; i++) {
+		char disk_json_path[4096];
+		snprintf(disk_json_path, sizeof(disk_json_path), "%s/%s/disk.json", root, names[i]);
+		char *source = read_dataset_source(disk_json_path);
+
+		fprintf(f, "%s\n    {\"name\": ", i == 0 ? "" : ",");
+		write_json_string(f, names[i]);
+		fprintf(f, ", \"path\": ");
+		write_json_string(f, names[i]);
+		fprintf(f, ", \"source\": ");
+		write_json_string(f, source);
+		fprintf(f, "}");
+
+		free(source);
+	}
+	fprintf(f, "%s]\n}\n", count > 0 ? "\n  " : "");
+
+	fclose(f);
+}
+
+/* mkdir -p: out_dir may nest a dataset directory under a shared output root
+ * (e.g. "out/0000") that doesn't exist yet, so each path segment needs to be
+ * created in turn rather than just the leaf. */
+static int mkdir_p(const char *dir)
+{
+	char path[4096];
+	snprintf(path, sizeof(path), "%s", dir);
+
+	char *p;
+	for (p = path + 1; *p != '\0'; p++) {
+		if (*p != '/')
+			continue;
+		*p = '\0';
+		if (mkdir(path, 0755) != 0 && errno != EEXIST) {
+			log_err("Could not create %s: %s", path, strerror(errno));
+			return -1;
+		}
+		*p = '/';
+	}
+	if (mkdir(path, 0755) != 0 && errno != EEXIST) {
+		log_err("Could not create %s: %s", path, strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
 int export_disk_json(struct disk_streams *disk, struct disk *disk_data,
                       struct bpb *bpb, struct fat *fat, const char *out_dir)
 {
 	char flux_dir[4096];
 	snprintf(flux_dir, sizeof(flux_dir), "%s/flux", out_dir);
 
-	if (mkdir(out_dir, 0755) != 0 && errno != EEXIST) {
-		log_err("Could not create %s: %s", out_dir, strerror(errno));
+	if (mkdir_p(out_dir) != 0)
 		return -1;
-	}
-	if (mkdir(flux_dir, 0755) != 0 && errno != EEXIST) {
-		log_err("Could not create %s: %s", flux_dir, strerror(errno));
+	if (mkdir_p(flux_dir) != 0)
 		return -1;
-	}
 
 	if (write_disk_json(disk, disk_data, bpb, fat, out_dir) != 0)
 		return -1;
@@ -267,6 +417,8 @@ int export_disk_json(struct disk_streams *disk, struct disk *disk_data,
 				return -1;
 		}
 	}
+
+	update_manifest(out_dir);
 
 	return 0;
 }

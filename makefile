@@ -13,7 +13,8 @@ SRCS = disk-analysis.c \
        kf-oob.c \
        atari-fs.c \
        visualise.c \
-       json-export.c
+       json-export.c \
+       stx-export.c
 
 OBJS = $(SRCS:.c=.o)
 DEPS = $(SRCS:.c=.d)

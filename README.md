@@ -16,3 +16,10 @@ a zoomable/pannable radial view of the disk surface, with flux/MFM/filesystem
 layer toggles, a per-track revolution selector, and a side selector. Click a
 track ring to load its full-resolution flux detail.
 
+To browse several disks from one running server, export each into its own
+subdirectory of a shared root (e.g. `disk-analysis -n misc/0000/part -j
+out/0000`, `disk-analysis -n misc/0003/part -j out/0003`, ...), copy
+`viewer/index.html` into `out/`, and serve `out/`. Each export
+(re)writes `manifest.json` in the shared root by scanning it for dataset
+subdirectories, and the viewer uses that to offer a dataset dropdown.
+

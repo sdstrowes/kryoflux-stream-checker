@@ -16,6 +16,7 @@
     font-size: 13px;
   }
   #controls label { display: flex; align-items: center; gap: 6px; }
+  #sourceName { color: #ddd; font-weight: 600; white-space: nowrap; }
   #controls select {
     background: #222; color: #ddd; border: 1px solid #444; border-radius: 4px;
     padding: 3px 6px; font-size: 13px;
@@ -73,6 +74,10 @@
 </head>
 <body>
 <div id="controls">
+  <label id="datasetLabel" style="display:none">Dataset
+    <select id="dataset"></select>
+  </label>
+  <div id="sourceName"></div>
   <label>Side
     <select id="side">
       <option value="0">0</option>
@@ -141,6 +146,11 @@ const sideSel = document.getElementById('side');
 const layerSel = document.getElementById('layer');
 const revSel = document.getElementById('revolution');
 const legendEl = document.getElementById('legend');
+const sourceNameEl = document.getElementById('sourceName');
+const datasetLabelEl = document.getElementById('datasetLabel');
+const datasetSel = document.getElementById('dataset');
+
+let basePath = ''; // '' or '<dataset-dir>/', prefixed onto disk.json / flux/*.json fetches
 
 let diskData = null;
 let side = '0'; // '0' | '1' | 'both' -- raw <select id="side"> value
@@ -233,7 +243,7 @@ function ensureDetailLoaded(s, t) {
   detailLoading = key;
   statusEl.textContent = 'loading track ' + t + '/' + s + '...';
   const tn = String(t).padStart(2, '0');
-  fetch('flux/' + s + '-' + tn + '.json')
+  fetch(basePath + 'flux/' + s + '-' + tn + '.json')
     .then(r => r.json())
     .then(data => {
       detailCache[key] = data;
@@ -828,11 +838,47 @@ revSel.addEventListener('change', () => {
 
 const params = new URLSearchParams(location.search);
 
-fetch('disk.json')
+/* A manifest.json at the served root (written by disk-analysis alongside a
+ * shared output directory of per-disk exports) lists the datasets available
+ * to switch between. If it's absent, fall back to the original single-dataset
+ * layout: disk.json/flux/ live right next to index.html. */
+fetch('manifest.json')
+  .then(r => r.ok ? r.json() : null)
+  .then(manifest => {
+    const datasets = (manifest && manifest.datasets) || [];
+    if (datasets.length > 0) {
+      datasetLabelEl.style.display = '';
+      datasetSel.innerHTML = '';
+      for (const ds of datasets) {
+        const o = document.createElement('option');
+        o.value = ds.path;
+        o.textContent = ds.source ? ds.name + ' (' + ds.source + ')' : ds.name;
+        datasetSel.appendChild(o);
+      }
+      const wanted = params.get('dataset');
+      const match = datasets.find(ds => ds.path === wanted);
+      basePath = (match ? match.path : datasets[0].path) + '/';
+      datasetSel.value = basePath.slice(0, -1);
+      datasetSel.onchange = () => {
+        const next = new URLSearchParams(location.search);
+        next.set('dataset', datasetSel.value);
+        location.search = next.toString();
+      };
+    }
+    loadDisk();
+  })
+  .catch(() => loadDisk());
+
+function loadDisk() {
+  fetch(basePath + 'disk.json')
   .then(r => r.json())
   .then(data => {
     diskData = data;
     statusEl.textContent = '';
+    if (data.source) {
+      sourceNameEl.textContent = data.source;
+      document.title = data.source + ' — Disk Surface Viewer';
+    }
     sideSel.innerHTML = '';
     for (let s = 0; s < diskData.sides; s++) {
       const o = document.createElement('option');
@@ -872,6 +918,7 @@ fetch('disk.json')
   .catch(err => {
     statusEl.textContent = 'failed to load disk.json: ' + err;
   });
+}
 
 resize();
 </script>
