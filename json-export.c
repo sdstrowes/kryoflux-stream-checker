@@ -321,7 +321,9 @@ static void update_manifest(const char *out_dir)
 			continue;
 
 		char disk_json_path[4096];
-		snprintf(disk_json_path, sizeof(disk_json_path), "%s/%s/disk.json", root, ent->d_name);
+		if (snprintf(disk_json_path, sizeof(disk_json_path), "%s/%s/disk.json",
+			     root, ent->d_name) >= (int)sizeof(disk_json_path))
+			continue;
 		FILE *test = fopen(disk_json_path, "r");
 		if (test == NULL)
 			continue;
@@ -337,12 +339,15 @@ static void update_manifest(const char *out_dir)
 		char tmp[256];
 		snprintf(tmp, sizeof(tmp), "%s", names[i]);
 		for (j = i - 1; j >= 0 && strcmp(names[j], tmp) > 0; j--)
-			snprintf(names[j + 1], sizeof(names[j + 1]), "%s", names[j]);
+			memcpy(names[j + 1], names[j], sizeof(names[j]));
 		snprintf(names[j + 1], sizeof(names[j + 1]), "%s", tmp);
 	}
 
 	char path[4096];
-	snprintf(path, sizeof(path), "%s/manifest.json", root);
+	if (snprintf(path, sizeof(path), "%s/manifest.json", root) >= (int)sizeof(path)) {
+		log_err("Manifest path too long: %s", root);
+		return;
+	}
 	FILE *f = fopen(path, "w");
 	if (f == NULL) {
 		log_err("Could not open %s for writing", path);
@@ -352,7 +357,9 @@ static void update_manifest(const char *out_dir)
 	fprintf(f, "{\n  \"datasets\": [");
 	for (i = 0; i < count; i++) {
 		char disk_json_path[4096];
-		snprintf(disk_json_path, sizeof(disk_json_path), "%s/%s/disk.json", root, names[i]);
+		if (snprintf(disk_json_path, sizeof(disk_json_path), "%s/%s/disk.json",
+			     root, names[i]) >= (int)sizeof(disk_json_path))
+			continue;
 		char *source = read_dataset_source(disk_json_path);
 
 		fprintf(f, "%s\n    {\"name\": ", i == 0 ? "" : ",");

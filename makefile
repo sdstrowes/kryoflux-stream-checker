@@ -1,7 +1,7 @@
 TARGET  = disk-analysis
 CC      = gcc
 CFLAGS  = -W -Wall -Wextra -g
-LDFLAGS = -lncurses
+LDFLAGS = -lncurses -lm
 
 SRCS = disk-analysis.c \
        disk-analysis-log.c \
