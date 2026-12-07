@@ -9,13 +9,14 @@
 
 #include "atari-fs.h"
 #include "disk-analysis-log.h"
+#include "disk-streams.h"
 #include "fluxstream.h"
 #include "input.h"
+#include "json-export.h"
+#include "stx-export.h"
 #include "mfm.h"
 
 #include <sys/queue.h>
-
-#define SIDES      2
 
 void print_help(char *binary_name)
 {
@@ -26,22 +27,45 @@ void print_help(char *binary_name)
 	printf(" -d: enable debug\n");
 	printf(" -h: this help\n");
 	printf(" -o <dir>: extract files to directory\n");
+	printf(" -j <dir>: write flux/mfm/filesystem data to JSON in directory\n");
+	printf(" -s <file>: write a raw sector image (.st) using the boot sector's geometry;\n"
+	       "            unreadable sectors are written as zeros\n");
+	printf(" -x <file>: write a Pasti image (.stx), keeping copy protection: odd sector\n"
+	       "            IDs, CRC errors, fuzzy bits and sector timing\n");
 }
 
-//struct track_data {
-//	struct track t;
-//	STAILQ_ENTRY(track_data) next;
-//};
-//STAILQ_HEAD(side, track_data);
-
-struct side {
-	struct track t[TRACK_MAX];
-};
-
-struct disk_streams {
-	struct side side[SIDES];
-	char *name_prefix;
-};
+/* Write every logical sector, in .st order, to path. Returns the number of
+ * sectors that had to be zero-filled, or -1 on error. */
+static int write_st_image(struct disk *disk_data, struct bpb *bpb, const char *path)
+{
+	FILE *f = fopen(path, "wb");
+	if (f == NULL) {
+		log_err("Cannot open %s: %s", path, strerror(errno));
+		return -1;
+	}
+	uint8_t *zeros = calloc(bpb->bytes_per_sector, 1);
+	int missing = 0;
+	for (uint32_t lsn = 0; lsn < bpb->total_sectors; lsn++) {
+		struct sector *s = get_logical_sector(disk_data, bpb, (uint16_t)lsn);
+		const uint8_t *buf = zeros;
+		if (s != NULL && s->data.data_len >= bpb->bytes_per_sector)
+			buf = s->data.data;
+		else
+			missing++;
+		if (fwrite(buf, 1, bpb->bytes_per_sector, f) != bpb->bytes_per_sector) {
+			log_err("Write to %s failed: %s", path, strerror(errno));
+			free(zeros);
+			fclose(f);
+			return -1;
+		}
+	}
+	free(zeros);
+	if (fclose(f) != 0) {
+		log_err("Write to %s failed: %s", path, strerror(errno));
+		return -1;
+	}
+	return missing;
+}
 
 void init_struct_disk(struct disk_streams *disk, char *name_prefix)
 {
@@ -233,12 +257,15 @@ static int count_decoded_sectors(struct disk *disk_data)
 int main(int argc, char *argv[])
 {
 	char c;
-	char *fn_prefix = NULL;
-	char *out_dir   = NULL;
+	char *fn_prefix  = NULL;
+	char *out_dir    = NULL;
+	char *json_dir   = NULL;
+	char *st_file    = NULL;
+	char *stx_file   = NULL;
 	int log_level = LOG_INFO;
 
 	opterr = 0;	// silence error output on bad options
-	while ((c = getopt(argc, argv, "dhn:o:")) != -1) {
+	while ((c = getopt(argc, argv, "dhj:n:o:s:x:")) != -1) {
 		switch (c) {
 		case 'n': {
 			fn_prefix = optarg;
@@ -246,6 +273,18 @@ int main(int argc, char *argv[])
 		}
 		case 'o': {
 			out_dir = optarg;
+			break;
+		}
+		case 'j': {
+			json_dir = optarg;
+			break;
+		}
+		case 's': {
+			st_file = optarg;
+			break;
+		}
+		case 'x': {
+			stx_file = optarg;
 			break;
 		}
 		case 'd': {
@@ -274,14 +313,66 @@ int main(int argc, char *argv[])
 
 	parse_buffers_from_files(&disk);
 
-	//parse_buffers_from_files(&disk);
-
 	parse_atari_mfm_from_flux(&disk, &disk_data);
 
 	consolidate_sectors(&disk, &disk_data);
 
+	int recovered = fill_missing_sectors(&disk, &disk_data);
+	if (recovered > 0)
+		printf("Recovered %d sector%s the MFM decoder missed by re-decoding the flux\n",
+		       recovered, recovered == 1 ? "" : "s");
+	detect_protection(&disk);
+
 	struct bpb bpb;
-	if (parse_boot_sector(&disk_data, &bpb) != 0) {
+	struct bpb *bpb_ptr = NULL;
+	struct fat fat;
+	struct fat *fat_ptr = NULL;
+
+	int have_bpb = (parse_boot_sector(&disk_data, &bpb) == 0);
+	if (have_bpb) {
+		bpb_ptr = &bpb;
+		print_bpb(&bpb);
+		check_sector_completeness(&disk_data, &bpb);
+
+		if (read_fat(&disk_data, &bpb, &fat) == 0) {
+			fat_ptr = &fat;
+			print_fat_summary(&fat);
+			print_directory_tree(&disk_data, &bpb, &fat);
+		}
+		else {
+			log_err("Failed to read FAT");
+		}
+	}
+
+	if (json_dir != NULL) {
+		if (export_disk_json(&disk, &disk_data, bpb_ptr, fat_ptr, json_dir) != 0)
+			log_err("Failed to write JSON export to %s", json_dir);
+		else
+			printf("JSON export written to: %s\n", json_dir);
+	}
+
+	if (stx_file != NULL) {
+		struct stx_stats ss;
+		if (export_stx(&disk, stx_file, &ss) == 0)
+			printf("STX image written to: %s (%d tracks, %d sectors; %d timed, "
+			       "%d CRC errors, %d fuzzy, %d without data, %d odd IDs, "
+			       "%d ghost tracks dropped)\n",
+			       stx_file, ss.tracks, ss.sectors, ss.timed, ss.crc_errors,
+			       ss.fuzzy, ss.no_data, ss.odd_ids, ss.ghost_tracks);
+	}
+
+	if (st_file != NULL) {
+		if (!have_bpb)
+			log_err("No boot sector geometry; not writing %s", st_file);
+		else {
+			int missing = write_st_image(&disk_data, &bpb, st_file);
+			if (missing >= 0)
+				printf("Sector image written to: %s (%d of %u sectors zero-filled)\n",
+				       st_file, missing, bpb.total_sectors);
+		}
+	}
+
+	if (!have_bpb) {
 		int decoded = count_decoded_sectors(&disk_data);
 		if (decoded > 0)
 			printf("Disk has %d readable MFM sectors but no valid boot sector.\n"
@@ -289,18 +380,14 @@ int main(int argc, char *argv[])
 			       decoded);
 		else
 			printf("No readable sectors found on disk.\n");
+		free_struct_disk(&disk);
 		return 1;
 	}
-	print_bpb(&bpb);
-	check_sector_completeness(&disk_data, &bpb);
 
-	struct fat fat;
-	if (read_fat(&disk_data, &bpb, &fat) != 0) {
-		log_err("Failed to read FAT");
+	if (fat_ptr == NULL) {
+		free_struct_disk(&disk);
 		return 1;
 	}
-	print_fat_summary(&fat);
-	print_directory_tree(&disk_data, &bpb, &fat);
 
 	if (out_dir != NULL) {
 		if (extract_files(&disk_data, &bpb, &fat, out_dir) == 0)
