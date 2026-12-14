@@ -96,6 +96,8 @@ static int flux_to_cells(struct track *tr, uint32_t from, uint32_t to, struct ce
 
 	double cell = 2.0, t = 0.0;
 	for (uint32_t i = from; i < to; i++) {
+		if (tr->flux_buffer[i].val == 0)   // not a flux: see append_stream()
+			continue;
 		double dt = tr->flux_buffer[i].val * tick_us;
 		int n = (int)lround(dt / cell);
 		if (n < 1) n = 1;

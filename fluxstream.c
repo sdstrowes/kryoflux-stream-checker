@@ -48,46 +48,12 @@ uint32_t append_stream(struct track *track, flux_t flux_val, uint32_t flux_buffe
 	track->flux_buffer[flux_buffer_pos].val = flux_val;
 
 	// idx becomes a marker for the last entry in the array
-	track->flux_buf_idx = flux_buffer_pos;
+	track->flux_buf_idx = flux_buffer_pos + 1;
 
 	//*flux_buffer_pos = *flux_buffer_pos + 1;
 
 	return flux_buffer_pos + 1;
 }
-
-
-int parse_flux2(struct track *track, uint8_t header_val, bool ovl16, uint32_t stream_pos, uint32_t flux_buffer_pos)
-{
-	uint8_t val = track->isb[stream_pos];
-
-	flux_t fluxval = (header_val << 8) + val;
-	if (ovl16) {
-		fluxval = 0x10000 + fluxval;
-	}
-
-	log_dbg("flux2: header: %02x value:%02x", header_val, val);
-	log_dbg("flux2: appending %08x (pos %04x)", fluxval, stream_pos);
-
-	flux_buffer_pos = append_stream(track, fluxval, flux_buffer_pos);
-
-	return flux_buffer_pos;
-}
-
-int parse_flux3(struct track *track, bool ovl16, uint32_t stream_pos, uint32_t flux_buffer_pos)
-{
-	uint8_t val1 = track->isb[stream_pos];
-	uint8_t val2 = track->isb[stream_pos+1];
-
-	flux_t fluxval = (val1 << 8) + val2;
-	if (ovl16) {
-		fluxval = 0x10000 + fluxval;
-	}
-
-	flux_buffer_pos = append_stream(track, fluxval, flux_buffer_pos);
-
-	return flux_buffer_pos;
-}
-
 
 
 void dump_stream(struct track *track)
@@ -127,6 +93,10 @@ int decode_pass(struct track *track, uint32_t index, uint32_t next_index, uint32
 	// parse whole track
 	int error_count = 0;
 	while (index < next_index && index < track->flux_buf_idx) {
+		if (track->flux_buffer[index].val == 0) {   // not a flux: see append_stream()
+			index++;
+			continue;
+		}
 		double flux_us = track->flux_buffer[index].val / track->sample_clock;
 		if (test_flux_timing(flux_us)) {
 			error_count++;
@@ -155,7 +125,7 @@ int decode_pass(struct track *track, uint32_t index, uint32_t next_index, uint32
 	}
 
 	if (pass < track->stats.pass_count_max) {
-		track->stats.error_rate[pass] = (error_count / (float)flux_count * 100);
+		track->stats.error_rate[pass] = flux_count ? (error_count / (float)flux_count * 100) : 0;
 	}
 
 	return index;
@@ -220,92 +190,6 @@ int decode_flux(struct track *track)
 
 	return 0;
 }
-
-
-//int parse_flux_stream(&disk->side[side].t[track], uint8_t side, uint8_t track)
-//int parse_flux_stream(struct track *track, uint8_t side, uint8_t track_num)
-//{
-//	//int i = 0;
-//	bool ovl16 = false;
-//	int stream_pos = 0;
-//	int flux_buffer_pos = 0;
-//	while (stream_pos < track->isb_idx) {
-//
-//		// http://www.softpres.org/kryoflux:stream
-//		uint8_t encoding_marker = track->isb[stream_pos];
-//		switch (encoding_marker) {
-//		case 0x00:
-//		case 0x01:
-//		case 0x02:
-//		case 0x03:
-//		case 0x04:
-//		case 0x05:
-//		case 0x06:
-//		case 0x07: {
-//			log_dbg("SECTION [%02x] flux2", encoding_marker);
-//			flux_buffer_pos = parse_flux2(track, encoding_marker, ovl16, stream_pos, flux_buffer_pos);
-//			ovl16 = false;
-//			stream_pos += 2;
-//			break;
-//		}
-//		// one-byte no-op
-//		case 0x08: {
-//			log_dbg("SECTION [%02x] no-op 1", encoding_marker);
-//			stream_pos += 1;
-//			break;
-//		}
-//		// two-byte no-op
-//		case 0x09: {
-//			log_dbg("SECTION [%02x] no-op 2", encoding_marker);
-//			stream_pos += 2;
-//			break;
-//		}
-//		// three-byte no-op; seek forward two additional bytes
-//		case 0x0a: {
-//			log_dbg("SECTION [%02x] no-op 3", encoding_marker);
-//			stream_pos += 3;
-//			break;
-//		}
-//		// ovl16 ("overflow")
-//		case 0x0b: {
-//			log_dbg("SECTION [%02x] Overflow16, next flux block should be += 0x10000?", encoding_marker);
-//			ovl16 = true;
-//			stream_pos += 1;
-//			break;
-//		}
-//		// flux3
-//		case 0x0c: {
-//			log_dbg("SECTION [%02x] flux3", encoding_marker);
-//			flux_buffer_pos = parse_flux3(track, ovl16, stream_pos, flux_buffer_pos);
-//			ovl16 = false;
-//
-//			stream_pos += 3;
-//			break;
-//		}
-//		case 0x0d: {
-//			log_err("OOB found in ISB stream");
-//		}
-//		default: {
-//			if (encoding_marker >= 0x0e) {
-//				if (ovl16) {
-//					flux_buffer_pos = append_stream(track, 0x10000 + encoding_marker, flux_buffer_pos);
-//					ovl16 = false;
-//				}
-//				else {
-//					flux_buffer_pos = append_stream(track, encoding_marker, flux_buffer_pos);
-//				}
-//			}
-//			else {
-//				log_err("Error: Unknown block type %x", encoding_marker);
-//			}
-//			stream_pos += 1;
-//		}
-//		}
-//	}
-//
-//	return 0;
-//
-//}
 
 
 void free_stream(struct track *track)

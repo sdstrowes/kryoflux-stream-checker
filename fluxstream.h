@@ -148,7 +148,6 @@ struct track {
 
 
 uint32_t append_stream(struct track *track, flux_t flux_val, uint32_t flux_buffer_pos);
-int  parse_flux_stream(struct track *, uint8_t side, uint8_t track);
 int  decode_flux(struct track *);
 void dump_stream(struct track *);
 void free_stream(struct track *);

@@ -71,7 +71,7 @@ int parse_buffers_from_raw(char *fn, struct track *track, uint8_t side, uint8_t 
 	uint8_t encoding_marker;
 	int rc;
 	bool eod = false;
-	bool ovl16 = false;
+	flux_t ovl = 0;   // 0x10000 per Ovl16 block, added to the next flux
 
 	while (!eod) {
 		rc = fread(&encoding_marker, 1, 1, f);
@@ -99,7 +99,9 @@ int parse_buffers_from_raw(char *fn, struct track *track, uint8_t side, uint8_t 
 			}
 			append_isb(track, encoding_marker, stream_pos);   // the value from the header
 			append_isb(track,             val, stream_pos+1); // the value in the next byte
-
+			// Flux2: 0x000-0x7ff, mostly gaps too long for a Flux1
+			append_stream(track, ovl + (((flux_t)encoding_marker << 8) | val), stream_pos);
+			ovl = 0;
 			stream_pos += 2;
 			break;
 		}
@@ -140,6 +142,7 @@ int parse_buffers_from_raw(char *fn, struct track *track, uint8_t side, uint8_t 
 		// ovl16 ("overflow")
 		case 0x0b: {
 			log_dbg("SECTION [%02x] Overflow16, next flux block should be += 0x10000?", encoding_marker);
+			ovl += 0x10000;
 			append_isb(track, encoding_marker, stream_pos);   // the value from the header
 			stream_pos += 1;
 			break;
@@ -162,7 +165,9 @@ int parse_buffers_from_raw(char *fn, struct track *track, uint8_t side, uint8_t 
 			append_isb(track, encoding_marker, stream_pos);   // the value from the header
 			append_isb(track,            val1, stream_pos+1); // the value in the next byte
 			append_isb(track,            val2, stream_pos+2); // the value in the next byte
-
+			// Flux3: a 16-bit value, big-endian
+			append_stream(track, ovl + (((flux_t)val1 << 8) | val2), stream_pos);
+			ovl = 0;
 			stream_pos += 3;
 			break;
 		}
@@ -182,13 +187,8 @@ int parse_buffers_from_raw(char *fn, struct track *track, uint8_t side, uint8_t 
 		}
 		default: {
 			if (encoding_marker >= 0x0e) {
-				if (ovl16) {
-					append_stream(track, 0x10000 + encoding_marker, stream_pos);
-					ovl16 = false;
-				}
-				else {
-					append_stream(track, encoding_marker, stream_pos);
-				}
+				append_stream(track, ovl + encoding_marker, stream_pos);
+				ovl = 0;
 
 				append_isb(track, encoding_marker, stream_pos);   // the value from the header
 			}
@@ -199,6 +199,11 @@ int parse_buffers_from_raw(char *fn, struct track *track, uint8_t side, uint8_t 
 		}
 		}
 	}
+
+	// end the flux buffer where the stream ends, not at the last flux:
+	// multi-byte cells are imporant here
+	if (stream_pos > track->flux_buf_idx && track->flux_buf_idx > 0)
+		append_stream(track, 0, stream_pos - 1);
 
 	fclose(f);
 

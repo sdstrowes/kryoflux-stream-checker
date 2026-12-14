@@ -78,6 +78,8 @@ static void compute_flux_overview(struct track *track, char *out)
 
 	double elapsed = 0.0;
 	for (i = flux_start; i < flux_end; i++) {
+		if (track->flux_buffer[i].val == 0)   // not a flux: see append_stream()
+			continue;
 		double flux_us = track->flux_buffer[i].val / track->sample_clock;
 		int b0 = bucket_of(elapsed, total_time, FLUX_OVERVIEW_BUCKETS);
 		int b1 = bucket_of(elapsed + flux_us, total_time, FLUX_OVERVIEW_BUCKETS);
@@ -232,6 +234,8 @@ static int write_track_flux_json(struct track *track, const char *out_dir)
 
 		int first_val = 1;
 		for (j = flux_start; j < flux_end; j++) {
+			if (track->flux_buffer[j].val == 0)   // not a flux: see append_stream()
+				continue;
 			if (!first_val) fputc(',', f);
 			first_val = 0;
 			fprintf(f, "%u", track->flux_buffer[j].val);
